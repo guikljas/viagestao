@@ -1,6 +1,8 @@
 """Persistência, segurança de senha e isolamento por empresa."""
 
 import os, re, sqlite3, hashlib, hmac, secrets
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +26,26 @@ STATUS_DESPESA = ["Rascunho", "Pendente", "Aprovada", "Reprovada", "Paga", "Canc
 STATUS_VIAGEM = ["Planejada", "Em andamento", "Finalizada", "Cancelada"]
 PERFIS = ["Administrador", "Usuário"]
 VERSAO_ESQUEMA = 7
+_leituras_atuais = ContextVar("leituras_atuais", default=None)
+
+
+@contextmanager
+def escopo_leitura():
+    """Reutiliza uma conexão de leitura apenas durante uma requisição.
+
+    Cada requisição mantém seu próprio estado, inclusive com usuários em paralelo.
+    Escritas continuam nas transações explícitas já usadas pelo sistema.
+    """
+    estado = {"conexao": None}
+    token = _leituras_atuais.set(estado)
+    try:
+        yield
+    finally:
+        try:
+            if estado["conexao"] is not None:
+                estado["conexao"].close()
+        finally:
+            _leituras_atuais.reset(token)
 
 
 class _ConexaoPostgres:
@@ -78,10 +100,24 @@ def verificar_senha(p, h):
 
 
 def _rows(q, p=()):
+    estado = _leituras_atuais.get()
+    if estado is not None:
+        if estado["conexao"] is None:
+            conexao = conectar()
+            try:
+                # Libera a transação após cada SELECT no pooler do Neon.
+                if USANDO_POSTGRES:
+                    conexao.raw.autocommit = True
+            except Exception:
+                conexao.close()
+                raise
+            estado["conexao"] = conexao
+        return estado["conexao"].execute(q, p).fetchall()
     c = conectar()
-    r = c.execute(q, p).fetchall()
-    c.close()
-    return r
+    try:
+        return c.execute(q, p).fetchall()
+    finally:
+        c.close()
 
 
 def _one(q, p=()):
@@ -878,6 +914,8 @@ def resumo_dashboard(e):
         media_motorista=total_lancado / len(ms) if ms else 0,
         despesas=ds,
         despesas_gerais=despesas_gerais,
+        viagens_dados=vs,
+        motoristas_dados=ms,
     )
 
 

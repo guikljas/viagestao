@@ -5,6 +5,7 @@ from datetime import date
 from functools import wraps
 from flask import (
     Flask,
+    g,
     abort,
     flash,
     redirect,
@@ -15,7 +16,6 @@ from flask import (
     send_file,
 )
 import database as db
-from relatorio import gerar_relatorio
 from utils import fmt_placa
 from analise import (
     analisar_consumo_mes,
@@ -46,6 +46,19 @@ app.jinja_env.filters["placa"] = fmt_placa
 db.inicializar()
 
 
+@app.before_request
+def abrir_escopo_leitura():
+    g.escopo_leitura = db.escopo_leitura()
+    g.escopo_leitura.__enter__()
+
+
+@app.teardown_request
+def fechar_escopo_leitura(erro=None):
+    escopo = g.pop("escopo_leitura", None)
+    if escopo is not None:
+        escopo.__exit__(type(erro) if erro else None, erro, None)
+
+
 def login_required(f):
     @wraps(f)
     def wrapped(*args, **kwargs):
@@ -66,7 +79,7 @@ def context():
     empresa_id = request.args.get("empresa", empresa_padrao, type=int)
     if empresa_id is None:
         empresa_id = empresa_padrao
-    if not db.usuario_tem_empresa(session["user_id"], empresa_id):
+    if not any(item["id"] == empresa_id for item in empresas):
         empresa_id = empresas[0]["id"]
     session["empresa_id"] = empresa_id
     return empresas, empresa_id, next(e for e in empresas if e["id"] == empresa_id)
@@ -131,14 +144,17 @@ def dashboard():
     for x in despesas:
         categories[x["categoria"]] = categories.get(x["categoria"], 0) + x["valor"]
     veiculos = db.listar_veiculos(eid)
-    todas_viagens = viagens_da_empresa(eid)
+    todas_viagens = resumo["viagens_dados"]
+    despesas_por_viagem = {viagem["id"]: [] for viagem in todas_viagens}
+    for despesa in resumo["despesas"]:
+        despesas_por_viagem[despesa["viagem_id"]].append(despesa)
     frota_historica = analisar_frota_historica(
-        [(viagem, db.listar_despesas(viagem["id"])) for viagem in todas_viagens],
+        [(viagem, despesas_por_viagem[viagem["id"]]) for viagem in todas_viagens],
         veiculos,
         resumo["despesas_gerais"],
     )
     alertas = calcular_alertas_operacionais(
-        db.listar_motoristas(eid), veiculos, date.today()
+        resumo["motoristas_dados"], veiculos, date.today()
     )
     return render_template(
         "dashboard.html",
@@ -176,22 +192,14 @@ def rentabilidade():
         and str(viagem["data_inicio"]) < fim_exclusivo
         and str(viagem["data_fim"] or viagem["data_inicio"]) >= inicio
     ]
-    despesas_por_viagem = {
-        viagem["id"]: [
-            item
-            for item in db.listar_despesas(viagem["id"])
-            if inicio <= str(item["data"]) < fim_exclusivo
-        ]
-        for viagem in viagens
-    }
-    cargas_por_viagem = {
-        viagem["id"]: [
-            item
-            for item in db.listar_cargas(viagem["id"])
-            if inicio <= str(item["data"]) < fim_exclusivo
-        ]
-        for viagem in viagens
-    }
+    despesas_por_viagem = {viagem["id"]: [] for viagem in viagens}
+    cargas_por_viagem = {viagem["id"]: [] for viagem in viagens}
+    for item in db.listar_despesas_por_viagens(despesas_por_viagem):
+        if inicio <= str(item["data"]) < fim_exclusivo:
+            despesas_por_viagem[item["viagem_id"]].append(item)
+    for item in db.listar_cargas_por_viagens(cargas_por_viagem):
+        if inicio <= str(item["data"]) < fim_exclusivo:
+            cargas_por_viagem[item["viagem_id"]].append(item)
     custos_gerais = [
         item
         for item in db.listar_despesas_gerais(eid, inicio, fim_exclusivo)
@@ -697,7 +705,9 @@ def relatorio_mensal():
     ano = max(2020, request.args.get("ano", hoje.year, type=int))
     mes = min(12, max(1, request.args.get("mes", hoje.month, type=int)))
     pagina = min(3, max(1, request.args.get("pagina", 1, type=int)))
-    relatorio = obter_dados_relatorio_mensal(eid, ano, mes)
+    relatorio = obter_dados_relatorio_mensal(
+        eid, ano, mes, incluir_historico=pagina == 1, incluir_consumo=pagina == 3
+    )
     dados = relatorio["dados"]
     viagens = relatorio["viagens"]
     despesas = relatorio["despesas"]
@@ -1187,6 +1197,9 @@ def excluir_usuario_publicado():
 @login_required
 def exportar_excel():
     context()
+    # Carrega a biblioteca de planilhas apenas quando o arquivo é solicitado.
+    from relatorio import gerar_relatorio
+
     # Em funções Vercel apenas /tmp é gravável; localmente também funciona.
     caminho = os.path.join(
         tempfile.gettempdir(),

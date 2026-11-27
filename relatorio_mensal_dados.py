@@ -26,7 +26,9 @@ def nome_mes(mes):
     return MESES[mes - 1]
 
 
-def obter_dados_relatorio_mensal(empresa_id, ano, mes):
+def obter_dados_relatorio_mensal(
+    empresa_id, ano, mes, *, incluir_historico=True, incluir_consumo=True
+):
     """Centraliza a mesma leitura usada pelo relatório mensal web.
 
     O fechamento pertence ao mês da data final da rota. Despesas e cargas são
@@ -35,19 +37,34 @@ def obter_dados_relatorio_mensal(empresa_id, ano, mes):
     """
     inicio_mes = date(ano, mes, 1)
     fim_mes = date(ano + 1, 1, 1) if mes == 12 else date(ano, mes + 1, 1)
+    indice_atual = ano * 12 + (mes - 1)
+    indice_inicial = indice_atual - 5
+    inicio_dados = (
+        date(indice_inicial // 12, indice_inicial % 12 + 1, 1)
+        if incluir_historico
+        else inicio_mes
+    )
     viagens_empresa = db.listar_viagens(empresa_id)
-    viagens = [
+    viagens_base = [
         viagem
         for viagem in viagens_empresa
         if viagem["data_fim"]
-        and inicio_mes.isoformat() <= str(viagem["data_fim"]) < fim_mes.isoformat()
+        and inicio_dados.isoformat() <= str(viagem["data_fim"]) < fim_mes.isoformat()
     ]
-    viagens_ids = [viagem["id"] for viagem in viagens]
-    despesas_viagem = db.listar_despesas_por_viagens(viagens_ids)
-    manutencoes = db.listar_despesas_gerais_periodo(
-        empresa_id, inicio_mes.isoformat(), fim_mes.isoformat()
+    base_ids = [viagem["id"] for viagem in viagens_base]
+    despesas_base = db.listar_despesas_por_viagens(base_ids)
+    manutencoes_base = db.listar_despesas_gerais_periodo(
+        empresa_id, inicio_dados.isoformat(), fim_mes.isoformat()
     )
-    cargas = db.listar_cargas_por_viagens(viagens_ids)
+    cargas_base = db.listar_cargas_por_viagens(base_ids)
+    viagens = [
+        viagem for viagem in viagens_base
+        if str(viagem["data_fim"]) >= inicio_mes.isoformat()
+    ]
+    viagens_ids = {viagem["id"] for viagem in viagens}
+    despesas_viagem = [item for item in despesas_base if item["viagem_id"] in viagens_ids]
+    cargas = [item for item in cargas_base if item["viagem_id"] in viagens_ids]
+    manutencoes = [item for item in manutencoes_base if str(item["data"]) >= inicio_mes.isoformat()]
     despesas = list(despesas_viagem) + [
         {
             **dict(item),
@@ -77,33 +94,15 @@ def obter_dados_relatorio_mensal(empresa_id, ano, mes):
             item["valor"] / total_categoria * 100 if total_categoria else 0.0
         )
 
-    indice_atual = ano * 12 + (mes - 1)
-    indice_inicial = indice_atual - 5
-    inicio_historico = date(indice_inicial // 12, indice_inicial % 12 + 1, 1)
-    viagens_historico = [
-        viagem
-        for viagem in viagens_empresa
-        if viagem["data_fim"]
-        and inicio_historico.isoformat() <= str(viagem["data_fim"]) < fim_mes.isoformat()
-    ]
-    despesas_historico = db.listar_despesas_por_viagens(
-        [viagem["id"] for viagem in viagens_historico]
-    )
-    manutencoes_historico = db.listar_despesas_gerais_periodo(
-        empresa_id, inicio_historico.isoformat(), fim_mes.isoformat()
-    )
-    cargas_historico = db.listar_cargas_por_viagens(
-        [viagem["id"] for viagem in viagens_historico]
-    )
     historico = []
-    for deslocamento in range(5, -1, -1):
+    for deslocamento in (range(5, -1, -1) if incluir_historico else ()):
         indice = indice_atual - deslocamento
         ano_item = indice // 12
         mes_item = indice % 12 + 1
         prefixo = f"{ano_item:04d}-{mes_item:02d}"
         ids_mes = {
             viagem["id"]
-            for viagem in viagens_historico
+            for viagem in viagens_base
             if str(viagem["data_fim"]).startswith(prefixo)
         }
         historico.append(
@@ -111,17 +110,17 @@ def obter_dados_relatorio_mensal(empresa_id, ano, mes):
                 "rotulo": f"{mes_item:02d}/{ano_item}",
                 "despesa": sum(
                     float(item["valor"] or 0)
-                    for item in despesas_historico
+                    for item in despesas_base
                     if item["viagem_id"] in ids_mes
                 )
                 + sum(
                     float(item["valor"] or 0)
-                    for item in manutencoes_historico
+                    for item in manutencoes_base
                     if str(item["data"]).startswith(prefixo)
                 ),
                 "receita": sum(
                     float(item["valor"] or 0)
-                    for item in cargas_historico
+                    for item in cargas_base
                     if item["viagem_id"] in ids_mes
                 ),
             }
@@ -136,11 +135,13 @@ def obter_dados_relatorio_mensal(empresa_id, ano, mes):
         if carga["viagem_id"] in cargas_por_viagem:
             cargas_por_viagem[carga["viagem_id"]].append(carga)
 
-    consumo = analisar_consumo_mes(
-        [(viagem, despesas_por_viagem[viagem["id"]]) for viagem in viagens],
-        veiculos=db.listar_veiculos(empresa_id),
-        motoristas=db.listar_motoristas(empresa_id),
-    )
+    consumo = {"por_veiculo": {}, "por_motorista": {}}
+    if incluir_consumo:
+        consumo = analisar_consumo_mes(
+            [(viagem, despesas_por_viagem[viagem["id"]]) for viagem in viagens],
+            veiculos=db.listar_veiculos(empresa_id),
+            motoristas=db.listar_motoristas(empresa_id),
+        )
 
     viagens_resumo = []
     motoristas = {}
